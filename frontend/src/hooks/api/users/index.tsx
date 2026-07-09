@@ -1,5 +1,6 @@
 export {
   useAddUserToWsNonE2EE,
+  useDeleteUserTotpConfiguration,
   useRemoveMyDuplicateAccounts,
   useRequestEmailChangeOTP,
   useRevokeMySessionById,
@@ -9,9 +10,11 @@ export {
 } from "./mutation";
 export {
   fetchOrgUsers,
+  useActivateMfa,
   useAddUsersToOrg,
   useDeleteMe,
   useDeleteOrgMembership,
+  useEnrollMfa,
   useGetMyDuplicateAccount,
   useGetMyIp,
   useGetMyOrganizationProjects,
@@ -21,13 +24,14 @@ export {
   useGetOrgUsers,
   useGetUser,
   useGetUserAction,
+  useGetUserTotpConfiguration,
   useGetUserTotpRegistration,
   useListUserGroupMemberships,
   useLogoutUser,
   useRegisterUserAction,
   useRevokeMySessions,
+  useSetMfaMethod,
   useUpdateOrgMembership,
-  useUpdateUserAuthMethods,
-  useUpdateUserMfa
+  useUpdateUserAuthMethods
 } from "./queries";
 export { userKeys } from "./query-keys";

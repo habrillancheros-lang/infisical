@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { apiRequest } from "@app/config/request";
+import { userKeys } from "@app/hooks/api/users/query-keys";
 
 import { webAuthnKeys } from "./queries";
 import {
@@ -9,7 +10,8 @@ import {
   TGenerateRegistrationOptionsResponse,
   TUpdateWebAuthnCredentialDTO,
   TVerifyAuthenticationDTO,
-  TVerifyRegistrationDTO
+  TVerifyRegistrationDTO,
+  TVerifyRegistrationResponse
 } from "./types";
 
 export const useGenerateRegistrationOptions = () =>
@@ -27,7 +29,7 @@ export const useVerifyRegistration = () => {
 
   return useMutation({
     mutationFn: async (dto: TVerifyRegistrationDTO) => {
-      const { data } = await apiRequest.post<{ credentialId: string; name?: string | null }>(
+      const { data } = await apiRequest.post<TVerifyRegistrationResponse>(
         "/api/v1/user/me/webauthn/register/verify",
         dto
       );
@@ -73,6 +75,7 @@ export const useDeleteWebAuthnCredential = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: webAuthnKeys.credentials });
+      queryClient.invalidateQueries({ queryKey: userKeys.getUser });
     }
   });
 };

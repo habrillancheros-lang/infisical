@@ -41,6 +41,7 @@ import { TAuthTokenServiceFactory } from "../auth-token/auth-token-service";
 import { TokenType } from "../auth-token/auth-token-types";
 import { TMembershipRoleDALFactory } from "../membership/membership-role-dal";
 import { TMembershipUserDALFactory } from "../membership-user/membership-user-dal";
+import { TMfaRecoveryCodeServiceFactory } from "../mfa-recovery-code/mfa-recovery-code-service";
 import { TNotificationServiceFactory } from "../notification/notification-service";
 import { NotificationType } from "../notification/notification-types";
 import { TOrgDALFactory } from "../org/org-dal";
@@ -76,7 +77,8 @@ type TAuthLoginServiceFactoryDep = {
   orgDAL: TOrgDALFactory;
   tokenService: TAuthTokenServiceFactory;
   smtpService: TSmtpService;
-  totpService: Pick<TTotpServiceFactory, "verifyUserTotp" | "verifyWithUserRecoveryCode">;
+  totpService: Pick<TTotpServiceFactory, "verifyUserTotp">;
+  mfaRecoveryCodeService: Pick<TMfaRecoveryCodeServiceFactory, "verifyAndConsumeRecoveryCode">;
   auditLogService: Pick<TAuditLogServiceFactory, "createAuditLog">;
   membershipUserDAL: TMembershipUserDALFactory;
   membershipRoleDAL: TMembershipRoleDALFactory;
@@ -93,6 +95,7 @@ export const authLoginServiceFactory = ({
   smtpService,
   orgDAL,
   totpService,
+  mfaRecoveryCodeService,
   auditLogService,
   notificationService,
   membershipUserDAL,
@@ -171,13 +174,15 @@ export const authLoginServiceFactory = ({
     email,
     authMethod,
     organizationId,
-    requiredMfaMethod
+    requiredMfaMethod,
+    sendEmailCode = true
   }: {
     userId: string;
     email?: string | null;
     authMethod: AuthMethod;
     organizationId?: string;
     requiredMfaMethod: MfaMethod;
+    sendEmailCode?: boolean;
   }) => {
     const appCfg = getConfig();
 
@@ -194,7 +199,7 @@ export const authLoginServiceFactory = ({
       { expiresIn: appCfg.JWT_MFA_LIFETIME }
     );
 
-    if (requiredMfaMethod === MfaMethod.EMAIL && email) {
+    if (requiredMfaMethod === MfaMethod.EMAIL && email && sendEmailCode) {
       await sendUserMfaCode({ userId, email });
     }
 
@@ -698,36 +703,35 @@ export const authLoginServiceFactory = ({
     const user = await userDAL.findById(userId);
 
     try {
-      if (mfaMethod !== requiredMfaMethod) {
+      enforceUserLockStatus(Boolean(user.isLocked), user.temporaryLockDateEnd);
+
+      // Recovery codes are account-level and bypass the configured second
+      // factor regardless of the required MFA method (email, TOTP or WebAuthn).
+      if (isRecoveryCode) {
+        await mfaRecoveryCodeService.verifyAndConsumeRecoveryCode({
+          userId,
+          recoveryCode: mfaToken
+        });
+      } else if (mfaMethod !== requiredMfaMethod) {
         throw new BadRequestError({
           message: `Invalid MFA method. ${requiredMfaMethod} verification is required.`
         });
-      }
-
-      enforceUserLockStatus(Boolean(user.isLocked), user.temporaryLockDateEnd);
-      if (mfaMethod === MfaMethod.EMAIL) {
+      } else if (mfaMethod === MfaMethod.EMAIL) {
         await tokenService.validateTokenForUser({
           type: TokenType.TOKEN_EMAIL_MFA,
           userId,
           code: mfaToken
         });
       } else if (mfaMethod === MfaMethod.TOTP) {
-        if (isRecoveryCode) {
-          await totpService.verifyWithUserRecoveryCode({
-            userId,
-            recoveryCode: mfaToken
-          });
-        } else {
-          if (mfaToken.length !== 6) {
-            throw new BadRequestError({
-              message: "Please use a valid TOTP code."
-            });
-          }
-          await totpService.verifyUserTotp({
-            userId,
-            totp: mfaToken
+        if (mfaToken.length !== 6) {
+          throw new BadRequestError({
+            message: "Please use a valid TOTP code."
           });
         }
+        await totpService.verifyUserTotp({
+          userId,
+          totp: mfaToken
+        });
       } else if (mfaMethod === MfaMethod.WEBAUTHN) {
         if (!mfaToken) {
           throw new BadRequestError({
@@ -742,6 +746,12 @@ export const authLoginServiceFactory = ({
         });
       }
     } catch (err) {
+      if (isRecoveryCode && err instanceof NotFoundError) {
+        throw new BadRequestError({
+          message: "No recovery codes are configured for this account. Please use another MFA method."
+        });
+      }
+
       const updatedUser = await processFailedMfaAttempt(userId);
       if (updatedUser.isLocked) {
         if (updatedUser.email) {
@@ -812,6 +822,22 @@ export const authLoginServiceFactory = ({
       isMfaVerified: true,
       mfaMethod
     });
+
+    if (isRecoveryCode && userEnc.email) {
+      await smtpService
+        .sendMail({
+          template: SmtpTemplates.MfaRecoveryCodeUsed,
+          subjectLine: "A recovery code was used to sign in to your Infisical account",
+          recipients: [userEnc.email],
+          substitutions: {
+            email: userEnc.email,
+            timestamp: new Date().toString(),
+            ip,
+            userAgent
+          }
+        })
+        .catch((err) => logger.error(err, "Failed to send MFA recovery code used email"));
+    }
 
     return { token, user: { ...userEnc, hashedPassword: null } };
   };
@@ -1372,7 +1398,8 @@ export const authLoginServiceFactory = ({
         email: user.email,
         authMethod: userAuthMethod,
         requiredMfaMethod,
-        organizationId: rootOrg.id
+        organizationId: rootOrg.id,
+        sendEmailCode: true
       });
 
       return { isMfaEnabled: true, mfa: mfaToken, mfaMethod: requiredMfaMethod } as const;

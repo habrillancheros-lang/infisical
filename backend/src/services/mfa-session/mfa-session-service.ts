@@ -7,13 +7,19 @@ import { TokenType } from "@app/services/auth-token/auth-token-types";
 import { SmtpTemplates, TSmtpService } from "@app/services/smtp/smtp-service";
 import { TTotpServiceFactory } from "@app/services/totp/totp-service";
 
-import { MfaSessionStatus, TGetMfaSessionStatusDTO, TMfaSession, TVerifyMfaSessionDTO } from "./mfa-session-types";
+import {
+  MfaSessionStatus,
+  TGetMfaSessionStatusDTO,
+  TIsMfaSessionActiveDTO,
+  TMfaSession,
+  TVerifyMfaSessionDTO
+} from "./mfa-session-types";
 
 type TMfaSessionServiceFactoryDep = {
-  keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry" | "deleteItem">;
+  keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry" | "setItemWithExpiryNX" | "deleteItem">;
   tokenService: Pick<TAuthTokenServiceFactory, "createTokenForUser" | "validateTokenForUser">;
   smtpService: Pick<TSmtpService, "sendMail">;
-  totpService: Pick<TTotpServiceFactory, "verifyUserTotp" | "verifyWithUserRecoveryCode">;
+  totpService: Pick<TTotpServiceFactory, "verifyUserTotp">;
 };
 
 export type TMfaSessionServiceFactory = ReturnType<typeof mfaSessionServiceFactory>;
@@ -36,14 +42,44 @@ export const mfaSessionServiceFactory = ({
     return JSON.parse(mfaSessionData) as TMfaSession;
   };
 
+  // Centralized guard that a step-up MFA session is authorized for a specific
+  // resource: it must exist, belong to the given user, target the given
+  // resourceId, and be ACTIVE. Every consumer MUST gate on this rather than
+  // re-implementing the checks, so a session minted for one resource (e.g. a
+  // low-value PAM account) can never be replayed against another (e.g. recovery
+  // codes). verifyMfaSession only flips PENDING -> ACTIVE; the resource binding
+  // is enforced here at the point of use.
+  const isMfaSessionActive = async ({ mfaSessionId, userId, resourceId }: TIsMfaSessionActiveDTO): Promise<boolean> => {
+    const mfaSession = await getMfaSession(mfaSessionId);
+    return Boolean(
+      mfaSession &&
+        mfaSession.userId === userId &&
+        mfaSession.resourceId === resourceId &&
+        mfaSession.status === MfaSessionStatus.ACTIVE
+    );
+  };
+
   // Helper function to update MFA session in Redis
   const updateMfaSession = async (mfaSession: TMfaSession, ttlSeconds: number): Promise<void> => {
     const mfaSessionKey = KeyStorePrefixes.MfaSession(mfaSession.sessionId);
     await keyStore.setItemWithExpiry(mfaSessionKey, ttlSeconds, JSON.stringify(mfaSession));
   };
 
-  // Helper function to send MFA code via email
+  // Sends an MFA code via email, throttled per user (mirrors the signup resend
+  // cooldown) so a caller that repeatedly triggers a send - e.g. re-hitting a
+  // step-up-gated endpoint - can't be used to flood the account inbox. SET NX is
+  // atomic, so concurrent sends collapse onto a single slot. The already-emailed
+  // code stays valid for its full TTL and is validated by userId (not by session),
+  // so skipping a send inside the window doesn't break verification of a freshly
+  // minted step-up session.
   const sendMfaCode = async (userId: string, email: string) => {
+    const cooldownAcquired = await keyStore.setItemWithExpiryNX(
+      KeyStorePrefixes.MfaCodeResendCooldown(userId),
+      KeyStoreTtls.MfaCodeResendCooldownInSeconds,
+      "1"
+    );
+    if (!cooldownAcquired) return;
+
     const code = await tokenService.createTokenForUser({
       type: TokenType.TOKEN_EMAIL_MFA,
       userId
@@ -170,6 +206,7 @@ export const mfaSessionServiceFactory = ({
     getMfaSessionStatus,
     sendMfaCode,
     getMfaSession,
+    isMfaSessionActive,
     deleteMfaSession
   };
 };

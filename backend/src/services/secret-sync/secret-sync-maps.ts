@@ -1,4 +1,5 @@
 import { AppConnection } from "@app/services/app-connection/app-connection-enums";
+import { extractAwsAccountId } from "@app/services/app-connection/aws/aws-connection-fns";
 import { SecretSync, SecretSyncPlanType } from "@app/services/secret-sync/secret-sync-enums";
 import { DestinationDuplicateCheckFn } from "@app/services/secret-sync/secret-sync-types";
 
@@ -211,11 +212,32 @@ export const SECRET_SYNC_SKIP_FIELDS_MAP: Record<SecretSync, string[]> = {
   [SecretSync.Cloud66]: ["stackName"]
 };
 
-const defaultDuplicateCheck: DestinationDuplicateCheckFn = () => true;
+const defaultDuplicateCheck: DestinationDuplicateCheckFn = async () => true;
+const awsDuplicateCheck: DestinationDuplicateCheckFn = async ({
+  existingConnectionId,
+  newConnectionId,
+  decryptConnection
+}) => {
+  if (!newConnectionId) return true;
+  if (existingConnectionId === newConnectionId) return true;
+  if (!existingConnectionId) return false;
+
+  const [existingConn, newConn] = await Promise.all([
+    decryptConnection(existingConnectionId),
+    decryptConnection(newConnectionId)
+  ]);
+
+  const existingAccountId = extractAwsAccountId(existingConn);
+  const newAccountId = extractAwsAccountId(newConn);
+
+  if (!existingAccountId || !newAccountId) return false;
+
+  return existingAccountId === newAccountId;
+};
 
 export const DESTINATION_DUPLICATE_CHECK_MAP: Record<SecretSync, DestinationDuplicateCheckFn> = {
-  [SecretSync.AWSParameterStore]: defaultDuplicateCheck,
-  [SecretSync.AWSSecretsManager]: defaultDuplicateCheck,
+  [SecretSync.AWSParameterStore]: awsDuplicateCheck,
+  [SecretSync.AWSSecretsManager]: awsDuplicateCheck,
   [SecretSync.GitHub]: defaultDuplicateCheck,
   [SecretSync.GCPSecretManager]: defaultDuplicateCheck,
   [SecretSync.AzureKeyVault]: defaultDuplicateCheck,
@@ -235,7 +257,7 @@ export const DESTINATION_DUPLICATE_CHECK_MAP: Record<SecretSync, DestinationDupl
   [SecretSync.Render]: defaultDuplicateCheck,
   [SecretSync.Flyio]: defaultDuplicateCheck,
   [SecretSync.TriggerDev]: defaultDuplicateCheck,
-  [SecretSync.GitLab]: (existingConfig, newConfig) => {
+  [SecretSync.GitLab]: ({ existingConfig, newConfig }) => {
     const existingTargetEnv = existingConfig.targetEnvironment as string | undefined;
     const newTargetEnv = newConfig.targetEnvironment as string | undefined;
 
